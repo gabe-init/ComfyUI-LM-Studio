@@ -78,8 +78,8 @@ class LMStudioNode:
             }
         }
 
-    RETURN_TYPES = ("STRING", "STRING")
-    RETURN_NAMES = ("response", "stats")
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("response", "stats", "available_models")
     FUNCTION = "get_response"
     CATEGORY = "LM Studio"
 
@@ -118,103 +118,92 @@ class LMStudioNode:
     def get_response(self, system_prompt: str, user_message: str, model_id: str, 
                     server_address: str, temperature: float, max_tokens: int,
                     thinking_tokens: bool, use_sdk: bool = True, 
-                    image: Optional[np.ndarray] = None, debug: bool = False) -> Tuple[str, str]:
+                    image: Optional[np.ndarray] = None, debug: bool = False) -> Tuple[str, str, str]:
         """Main entry point for getting LM Studio response"""
         
-        # Clean message content if thinking tokens disabled
+        # 1. Fetch available models for the new output pin
+        available_models = self._get_available_models(server_address)
+
+        # 2. RESTORED: Clean message content if thinking tokens disabled
         if not thinking_tokens:
             user_message = self._clean_thinking_tokens(user_message)
 
-        # Debug information
+        # 3. RESTORED: Detailed Debug information
         if debug:
             print(f"Debug: Starting get_response method")
             print(f"Debug: Model: {model_id}")
+            print(f"Debug: Server: {server_address}")
             print(f"Debug: Use SDK: {use_sdk}")
             print(f"Debug: Has image: {image is not None}")
             if image is not None:
                 print(f"Debug: Image shape: {image.shape}")
 
-        # Route to appropriate method
+        # 4. Route to appropriate method with all parameters passed
         if HAS_SDK and use_sdk:
-            return self._get_response_sdk(
-                system_prompt, user_message, model_id, temperature, 
-                max_tokens, thinking_tokens, image, debug
+            resp, stats = self._get_response_sdk(
+                system_prompt, user_message, model_id, server_address,
+                temperature, max_tokens, thinking_tokens, image, debug
             )
         else:
-            if image is not None and debug:
-                print("Warning: Image input is not supported with API mode. Install LM Studio SDK for image support.")
-            return self._get_response_api(
+            # Note: We now pass 'image' and 'debug' to the API fallback too
+            resp, stats = self._get_response_api(
                 system_prompt, user_message, model_id, server_address, 
-                temperature, thinking_tokens, debug
+                temperature, thinking_tokens, image, debug
             )
 
+        return (resp, stats, available_models)
+
     def _get_response_sdk(self, system_prompt: str, user_message: str, model_id: str,
-                         temperature: float, max_tokens: int, thinking_tokens: bool,
+                         server_address: str, temperature: float, max_tokens: int, thinking_tokens: bool,
                          image: Optional[np.ndarray] = None, debug: bool = False) -> Tuple[str, str]:
-        """Use the LM Studio SDK to get a response"""
+        """Use the LM Studio SDK to get a response with remote support"""
         temp_path = None
         
         try:
-            # Load the model
-            start_time = time.time() if debug else 0
+            # Extract host:port (e.g., 192.168.0.2:1234)
+            host_match = re.search(r'//([^/]+)', server_address)
+            remote_host = host_match.group(1) if host_match else "localhost:1234"
+
+            # CRITICAL: Configure the GLOBAL client before doing ANYTHING else.
+            # This stops the "Local API host port" discovery error.
+            lms.configure_default_client(remote_host)
+            
+            # Now use the global llm handle
             model = lms.llm(model_id)
             
             if debug:
-                print(f"Debug: Model loaded in {time.time() - start_time:.2f}s")
+                print(f"Debug: Connected to remote host {remote_host}")
             
-            # Create a new chat
             chat = lms.Chat(system_prompt)
             
-            # Handle image if provided
             if image is not None:
                 temp_path = self._prepare_image(image, debug)
                 if temp_path:
+                    # prepare_image now uses the configured default client
                     image_handle = lms.prepare_image(temp_path)
                     chat.add_user_message(user_message, images=[image_handle])
-                    if debug:
-                        print(f"Debug: Added image to chat message")
                 else:
-                    # Fallback to text-only if image preparation failed
                     chat.add_user_message(user_message)
             else:
                 chat.add_user_message(user_message)
             
-            # Configure generation parameters
-            config = {
-                "temperature": temperature,
-                "maxTokens": max_tokens,
-            }
+            result = model.respond(chat, config={"temperature": temperature, "maxTokens": max_tokens})
             
-            if debug:
-                print(f"Debug: Sending request with config: {config}")
-            
-            # Generate response
-            result = model.respond(chat, config=config)
-            
-            if debug:
-                print(f"Debug: Response received: {result.content[:100]}...")
-                print(f"Debug: Generation time: {result.stats.generation_time_sec}s")
-            
-            # Extract statistics
-            tokens_per_sec = getattr(result.stats, 'tokens_per_second', 0.0)
-            input_tokens = getattr(result.stats, 'prompt_tokens_count', 0)
-            output_tokens = getattr(result.stats, 'predicted_tokens_count', 0)
-            
-            # Format output
             output = result.content
             if not thinking_tokens:
                 output = self._clean_thinking_tokens(output)
             
-            stats_str = self._format_stats(tokens_per_sec, input_tokens, output_tokens)
-            
+            stats_str = self._format_stats(
+                getattr(result.stats, 'tokens_per_second', 0.0),
+                getattr(result.stats, 'prompt_tokens_count', 0),
+                getattr(result.stats, 'predicted_tokens_count', 0)
+            )
             return (output, stats_str)
             
         except Exception as e:
             error_message = f"Error processing with LM Studio SDK: {str(e)}"
-            print(error_message)
             return (error_message, self.default_stats)
         finally:
-            # Clean up temporary file
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
                 if debug:
@@ -222,55 +211,82 @@ class LMStudioNode:
 
     def _get_response_api(self, system_prompt: str, user_message: str, model_id: str,
                          server_address: str, temperature: float, thinking_tokens: bool,
-                         debug: bool = False) -> Tuple[str, str]:
-        """Use the LM Studio API to get a response (text-only)"""
-        headers = {"Content-Type": "application/json"}
+                         image: Optional[np.ndarray] = None, debug: bool = False) -> Tuple[str, str]:
+        """API Fallback with Vision support via Base64"""
+        import base64
+        from io import BytesIO
 
+        headers = {"Content-Type": "application/json"}
+        
+        # 1. Build the message content
+        # If there's an image, OpenAI format requires a list of objects
+        if image is not None:
+            try:
+                # Convert ComfyUI numpy tensor to Base64
+                pil_img = Image.fromarray(np.uint8(image[0] * 255))
+                buffered = BytesIO()
+                pil_img.save(buffered, format="JPEG", quality=85)
+                img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+                
+                user_content = [
+                    {"type": "text", "text": user_message},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{img_str}"}
+                    }
+                ]
+                if debug: print("Debug: Image converted to Base64 for API")
+            except Exception as e:
+                if debug: print(f"Debug: Image conversion failed: {e}")
+                user_content = user_message # Fallback to text
+        else:
+            user_content = user_message
+
+        # 2. Prepare the payload
         payload = {
             "model": model_id,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message}
+                {"role": "user", "content": user_content}
             ],
             "temperature": temperature,
             "stream": False
         }
 
         try:
-            response = requests.post(
-                f"{server_address}/api/v0/chat/completions",
-                headers=headers,
-                data=json.dumps(payload),
-                timeout=120
-            )
+            # Ensure URL has the correct suffix
+            url = f"{server_address.rstrip('/')}/v1/chat/completions"
+            
+            response = requests.post(url, headers=headers, json=payload, timeout=120)
             response.raise_for_status()
-
             result = response.json()
 
-            # Extract main response
             output = result['choices'][0]['message']['content']
             if not thinking_tokens:
                 output = self._clean_thinking_tokens(output)
 
-            # Extract statistics
+            # Stats handling
             usage = result.get('usage', {})
-            stats = result.get('stats', {})
-            
-            tokens_per_sec = stats.get("tokens_per_second", 0.0)
-            input_tokens = usage.get("prompt_tokens", 0)
-            output_tokens = usage.get("completion_tokens", 0)
-
-            stats_str = self._format_stats(tokens_per_sec, input_tokens, output_tokens)
+            stats_str = self._format_stats(0.0, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
 
             return (output, stats_str)
 
-        except requests.ConnectionError:
-            return (f"Connection error - is LM Studio running at {server_address}?", self.default_stats)
-        except requests.Timeout:
-            return ("Request timed out - try increasing timeout duration", self.default_stats)
         except Exception as e:
-            return (f"Error: {str(e)}", self.default_stats)
+            return (f"API Fallback Error: {str(e)}", self.default_stats)
 
+    def _get_available_models(self, server_address: str) -> str:
+        """Fetch list of loaded models from the server"""
+        try:
+            url = f"{server_address.rstrip('/')}/v1/models"
+            response = requests.get(url, timeout=3)
+            if response.status_code == 200:
+                models = response.json().get("data", [])
+                if not models:
+                    return "No models currently loaded in LM Studio."
+                return "\n".join([m["id"] for m in models])
+            return f"Server error: {response.status_code}"
+        except Exception as e:
+            return f"Could not connect to fetch models: {str(e)}"
 
 # Node registration
 NODE_CLASS_MAPPINGS = {
