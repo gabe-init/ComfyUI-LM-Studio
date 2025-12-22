@@ -166,7 +166,18 @@ class LMStudioNode:
 
             # CRITICAL: Configure the GLOBAL client before doing ANYTHING else.
             # This stops the "Local API host port" discovery error.
-            lms.configure_default_client(remote_host)
+            # Only configure if it hasn't been set yet
+            try:
+                lms.configure_default_client(remote_host)
+                if debug:
+                    print(f"Debug: Initialized LM Studio client at {remote_host}")
+            except Exception as e:
+                # If it's already created, we just ignore the error and proceed
+                if "already created" in str(e):
+                    if debug:
+                        print("Debug: Client already exists, skipping reconfiguration.")
+                else:
+                    raise e # Re-raise if it's a different, serious error
             
             # Now use the global llm handle
             model = lms.llm(model_id)
