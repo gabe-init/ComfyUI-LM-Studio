@@ -24,7 +24,7 @@ class LMStudioNode:
     Supports both text-only and text+image inputs
     """
     # Class-level cache for model listing to prevent network spam
-    _models_cache = {"data": "", "last_fetch": 0}
+    _models_cache = {} 
     CACHE_TTL = 30 # Seconds
 
     def __init__(self):
@@ -232,19 +232,31 @@ class LMStudioNode:
             return (f"API Error: {str(e)}", self.default_stats)
 
     def _get_available_models(self, server_address: str) -> str:
+        """Fetch models with per-server caching and robust URL handling"""
         now = time.time()
-        if now - self._models_cache["last_fetch"] < self.CACHE_TTL:
-            return self._models_cache["data"]
-
-        url_base = server_address if "://" in server_address else f"http://{server_address}"
-        url = f"{url_base.rstrip('/')}/v1/models"
         
+        # Normalize URL to use as a unique cache key
+        url_base = server_address if "://" in server_address else f"http://{server_address}"
+        url_base = url_base.rstrip('/')
+        url = f"{url_base}/v1/models"
+        
+        # Check if we have a valid cache entry for THIS specific server
+        if url_base in self._models_cache:
+            cache_entry = self._models_cache[url_base]
+            if now - cache_entry["last_fetch"] < self.CACHE_TTL:
+                return cache_entry["data"]
+
         try:
             response = requests.get(url, timeout=3)
             if response.status_code == 200:
                 models = response.json().get("data", [])
                 result = "\n".join([m["id"] for m in models]) if models else "No models loaded."
-                self._models_cache = {"data": result, "last_fetch": now}
+                
+                # Update cache for this specific URL
+                self._models_cache[url_base] = {
+                    "data": result,
+                    "last_fetch": now
+                }
                 return result
             return "Server Error"
         except Exception:
